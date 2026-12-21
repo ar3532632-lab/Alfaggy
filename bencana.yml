@@ -1,0 +1,488 @@
+name: bencana
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/bencana.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Tulis proyek mod
+        run: |
+          mkdir -p "$(dirname settings.gradle)"
+          cat > settings.gradle <<'__EOF__'
+          pluginManagement {
+              repositories {
+                  maven {
+                      name = 'Fabric'
+                      url = 'https://maven.fabricmc.net/'
+                  }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          __EOF__
+          mkdir -p "$(dirname gradle.properties)"
+          cat > gradle.properties <<'__EOF__'
+          org.gradle.jvmargs=-Xmx2G
+          org.gradle.parallel=true
+
+          # Minecraft 1.20.1 + Fabric
+          minecraft_version=1.20.1
+          yarn_mappings=1.20.1+build.10
+          loader_version=0.15.11
+          fabric_version=0.92.2+1.20.1
+
+          mod_version=1.0.0
+          maven_group=id.bos
+          archives_base_name=bencana
+          __EOF__
+          mkdir -p "$(dirname build.gradle)"
+          cat > build.gradle <<'__EOF__'
+          plugins {
+              id 'fabric-loom' version '1.5-SNAPSHOT'
+          }
+
+          version = project.mod_version
+          group = project.maven_group
+
+          base {
+              archivesName = project.archives_base_name
+          }
+
+          repositories {
+          }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+          }
+
+          processResources {
+              inputs.property "version", project.version
+              filesMatching("fabric.mod.json") {
+                  expand "version": project.version
+              }
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              it.options.release = 17
+              it.options.encoding = "UTF-8"
+          }
+
+          java {
+              sourceCompatibility = JavaVersion.VERSION_17
+              targetCompatibility = JavaVersion.VERSION_17
+          }
+          __EOF__
+          mkdir -p "$(dirname src/main/resources/fabric.mod.json)"
+          cat > src/main/resources/fabric.mod.json <<'__EOF__'
+          {
+            "schemaVersion": 1,
+            "id": "bencana",
+            "version": "${version}",
+            "name": "Bencana",
+            "description": "Gempa bumi, hujan meteor, dan badai petir. Muncul acak atau lewat perintah /bencana.",
+            "authors": ["Bos"],
+            "license": "MIT",
+            "environment": "*",
+            "entrypoints": {
+              "main": ["id.bos.bencana.BencanaMod"]
+            },
+            "depends": {
+              "fabricloader": ">=0.15.0",
+              "minecraft": "1.20.1",
+              "java": ">=17",
+              "fabric-api": "*"
+            }
+          }
+          __EOF__
+          mkdir -p "$(dirname src/main/java/id/bos/bencana/BencanaMod.java)"
+          cat > src/main/java/id/bos/bencana/BencanaMod.java <<'__EOF__'
+          package id.bos.bencana;
+
+          import java.io.IOException;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.util.ArrayList;
+          import java.util.Iterator;
+          import java.util.List;
+          import java.util.UUID;
+
+          import com.google.gson.Gson;
+          import com.google.gson.GsonBuilder;
+
+          import net.fabricmc.api.ModInitializer;
+          import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+          import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.block.BlockState;
+          import net.minecraft.block.Blocks;
+          import net.minecraft.entity.EntityType;
+          import net.minecraft.entity.LightningEntity;
+          import net.minecraft.entity.effect.StatusEffectInstance;
+          import net.minecraft.entity.effect.StatusEffects;
+          import net.minecraft.particle.ParticleTypes;
+          import net.minecraft.registry.tag.BlockTags;
+          import net.minecraft.server.MinecraftServer;
+          import net.minecraft.server.command.CommandManager;
+          import net.minecraft.server.command.ServerCommandSource;
+          import net.minecraft.server.network.ServerPlayerEntity;
+          import net.minecraft.server.world.ServerWorld;
+          import net.minecraft.sound.SoundCategory;
+          import net.minecraft.sound.SoundEvents;
+          import net.minecraft.text.Text;
+          import net.minecraft.util.Formatting;
+          import net.minecraft.util.math.BlockPos;
+          import net.minecraft.util.math.Vec3d;
+          import net.minecraft.world.Heightmap;
+          import net.minecraft.world.World;
+
+          public class BencanaMod implements ModInitializer {
+
+              public static class Config {
+                  public boolean auto_enabled = true;
+                  public int auto_min_minutes = 15;
+                  public int auto_max_minutes = 30;
+                  public int warning_seconds = 10;
+                  public boolean destroy_blocks = true;
+                  public boolean commands_need_op = false;
+                  public boolean enable_gempa = true;
+                  public boolean enable_meteor = true;
+                  public boolean enable_petir = true;
+              }
+
+              private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+              private static final java.util.Random RNG = new java.util.Random();
+
+              static Config config = new Config();
+              static final List<Task> TASKS = new ArrayList<>();
+              static final List<Task> PENDING = new ArrayList<>();
+              static int autoCountdown = -1;
+
+              interface Task {
+                  /** @return true kalau tugas sudah selesai. */
+                  boolean tick(MinecraftServer server);
+              }
+
+              @Override
+              public void onInitialize() {
+                  loadConfig();
+
+                  CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) ->
+                          dispatcher.register(CommandManager.literal("bencana")
+                                  .requires(src -> !config.commands_need_op || src.hasPermissionLevel(2))
+                                  .then(CommandManager.literal("gempa").executes(ctx -> run(ctx.getSource(), "gempa")))
+                                  .then(CommandManager.literal("meteor").executes(ctx -> run(ctx.getSource(), "meteor")))
+                                  .then(CommandManager.literal("petir").executes(ctx -> run(ctx.getSource(), "petir")))
+                                  .then(CommandManager.literal("acak").executes(ctx -> run(ctx.getSource(), "acak")))
+                                  .then(CommandManager.literal("stop").executes(ctx -> run(ctx.getSource(), "stop")))));
+
+                  ServerTickEvents.END_SERVER_TICK.register(BencanaMod::onServerTick);
+              }
+
+              // ------------------------------------------------------------------
+              // Penjadwal
+              // ------------------------------------------------------------------
+
+              private static void onServerTick(MinecraftServer server) {
+                  Iterator<Task> it = TASKS.iterator();
+                  while (it.hasNext()) {
+                      if (it.next().tick(server)) it.remove();
+                  }
+                  if (!PENDING.isEmpty()) {
+                      TASKS.addAll(PENDING);
+                      PENDING.clear();
+                  }
+
+                  if (config.auto_enabled && !server.getPlayerManager().getPlayerList().isEmpty()) {
+                      if (autoCountdown < 0) {
+                          autoCountdown = randomAutoTicks();
+                      } else if (--autoCountdown == 0) {
+                          startRandom(server, true);
+                          autoCountdown = -1;
+                      }
+                  }
+              }
+
+              private static int randomAutoTicks() {
+                  int min = Math.max(1, config.auto_min_minutes);
+                  int max = Math.max(min, config.auto_max_minutes);
+                  return (min + RNG.nextInt(max - min + 1)) * 1200;
+              }
+
+              static void schedule(Task t) {
+                  PENDING.add(t);
+              }
+
+              private static int run(ServerCommandSource src, String type) {
+                  MinecraftServer server = src.getServer();
+                  switch (type) {
+                      case "stop" -> {
+                          TASKS.clear();
+                          PENDING.clear();
+                          src.sendFeedback(() -> Text.literal("Semua bencana dihentikan."), false);
+                      }
+                      case "acak" -> {
+                          startRandom(server, false);
+                          src.sendFeedback(() -> Text.literal("Bencana acak dimulai."), false);
+                      }
+                      default -> {
+                          start(server, type, false);
+                          src.sendFeedback(() -> Text.literal("Bencana dimulai: " + type), false);
+                      }
+                  }
+                  return 1;
+              }
+
+              private static void startRandom(MinecraftServer server, boolean warn) {
+                  List<String> types = new ArrayList<>();
+                  if (config.enable_gempa) types.add("gempa");
+                  if (config.enable_meteor) types.add("meteor");
+                  if (config.enable_petir) types.add("petir");
+                  if (types.isEmpty()) return;
+                  start(server, types.get(RNG.nextInt(types.size())), warn);
+              }
+
+              private static void start(MinecraftServer server, String type, boolean warn) {
+                  String nama = switch (type) {
+                      case "gempa" -> "Gempa bumi";
+                      case "meteor" -> "Hujan meteor";
+                      default -> "Badai petir";
+                  };
+                  Runnable go = () -> launch(server, type);
+                  if (warn && config.warning_seconds > 0) {
+                      server.getPlayerManager().broadcast(
+                              Text.literal("Peringatan: " + nama + " dalam " + config.warning_seconds + " detik!")
+                                      .formatted(Formatting.RED, Formatting.BOLD),
+                              false);
+                      schedule(new Delay(config.warning_seconds * 20, go));
+                  } else {
+                      go.run();
+                  }
+              }
+
+              private static void launch(MinecraftServer server, String type) {
+                  if (type.equals("petir")) {
+                      server.getOverworld().setWeather(0, 12000, true, true);
+                  }
+                  List<ServerPlayerEntity> players = new ArrayList<>(server.getPlayerManager().getPlayerList());
+                  for (ServerPlayerEntity p : players) {
+                      if (p.getServerWorld().getRegistryKey() != World.OVERWORLD) continue;
+                      switch (type) {
+                          case "gempa" -> schedule(new QuakeTask(p.getUuid()));
+                          case "meteor" -> schedule(new ShowerTask(p.getUuid()));
+                          case "petir" -> schedule(new StormTask(p.getUuid()));
+                          default -> { }
+                      }
+                  }
+              }
+
+              // ------------------------------------------------------------------
+              // Tugas-tugas
+              // ------------------------------------------------------------------
+
+              static class Delay implements Task {
+                  private int left;
+                  private final Runnable action;
+
+                  Delay(int ticks, Runnable action) {
+                      this.left = ticks;
+                      this.action = action;
+                  }
+
+                  @Override
+                  public boolean tick(MinecraftServer server) {
+                      if (--left <= 0) {
+                          action.run();
+                          return true;
+                      }
+                      return false;
+                  }
+              }
+
+              /** Gempa: pusing, suara dentuman, dan tanah di sekitar pemain retak. */
+              static class QuakeTask implements Task {
+                  private final UUID id;
+                  private int ticks = 240;
+                  private boolean started = false;
+
+                  QuakeTask(UUID id) {
+                      this.id = id;
+                  }
+
+                  @Override
+                  public boolean tick(MinecraftServer server) {
+                      ServerPlayerEntity p = server.getPlayerManager().getPlayer(id);
+                      if (p == null || ticks-- <= 0) return true;
+                      ServerWorld w = p.getServerWorld();
+
+                      if (!started) {
+                          started = true;
+                          p.addStatusEffect(new StatusEffectInstance(StatusEffects.NAUSEA, 260, 0, false, false));
+                          p.sendMessage(Text.literal("Gempa! Menjauh dari tebing dan bangunan!").formatted(Formatting.RED), true);
+                      }
+                      if (ticks % 10 == 0) {
+                          w.playSound(null, p.getBlockPos(), SoundEvents.ENTITY_GENERIC_EXPLODE, SoundCategory.AMBIENT, 0.5f, 0.4f);
+                      }
+                      if (config.destroy_blocks && ticks % 15 == 0) {
+                          for (int i = 0; i < 6; i++) crack(w, p.getBlockPos());
+                      }
+                      return false;
+                  }
+              }
+
+              private static void crack(ServerWorld w, BlockPos center) {
+                  int x = center.getX() + RNG.nextInt(25) - 12;
+                  int z = center.getZ() + RNG.nextInt(25) - 12;
+                  if (!w.isChunkLoaded(new BlockPos(x, center.getY(), z))) return;
+                  int top = w.getTopY(Heightmap.Type.MOTION_BLOCKING_NO_LEAVES, x, z) - 1;
+                  BlockPos pos = new BlockPos(x, top, z);
+                  BlockState s = w.getBlockState(pos);
+                  if (s.isIn(BlockTags.DIRT) || s.isIn(BlockTags.BASE_STONE_OVERWORLD)
+                          || s.isIn(BlockTags.SAND) || s.isOf(Blocks.GRAVEL)) {
+                      w.breakBlock(pos, false);
+                  }
+              }
+
+              /** Hujan meteor: bola api jatuh dari langit di sekitar pemain dan meledak. */
+              static class ShowerTask implements Task {
+                  private final UUID id;
+                  private int spawnTicks = 400;
+                  private final List<double[]> meteors = new ArrayList<>();
+
+                  ShowerTask(UUID id) {
+                      this.id = id;
+                  }
+
+                  @Override
+                  public boolean tick(MinecraftServer server) {
+                      ServerPlayerEntity p = server.getPlayerManager().getPlayer(id);
+                      if (p == null) return true;
+                      ServerWorld w = p.getServerWorld();
+
+                      if (spawnTicks > 0) {
+                          if (spawnTicks == 400) {
+                              p.sendMessage(Text.literal("Meteor jatuh dari langit! Cari perlindungan!").formatted(Formatting.GOLD), true);
+                          }
+                          spawnTicks--;
+                          if (RNG.nextInt(10) == 0) spawnMeteor(w, p);
+                      }
+
+                      Iterator<double[]> it = meteors.iterator();
+                      while (it.hasNext()) {
+                          if (stepMeteor(w, it.next())) it.remove();
+                      }
+                      return spawnTicks <= 0 && meteors.isEmpty();
+                  }
+
+                  private void spawnMeteor(ServerWorld w, ServerPlayerEntity p) {
+                      double dxp = RNG.nextDouble() * 60 - 30;
+                      double dzp = RNG.nextDouble() * 60 - 30;
+                      if (Math.abs(dxp) < 8 && Math.abs(dzp) < 8) return;
+                      double x = p.getX() + dxp;
+                      double z = p.getZ() + dzp;
+                      int bx = (int) Math.floor(x);
+                      int bz = (int) Math.floor(z);
+                      if (!w.isChunkLoaded(new BlockPos(bx, (int) p.getY(), bz))) return;
+                      double y = w.getTopY(Heightmap.Type.MOTION_BLOCKING, bx, bz) + 60;
+                      meteors.add(new double[] { x, y, z, RNG.nextDouble() - 0.5, RNG.nextDouble() - 0.5 });
+                  }
+              }
+
+              private static boolean stepMeteor(ServerWorld w, double[] m) {
+                  m[0] += m[3];
+                  m[1] -= 1.8;
+                  m[2] += m[4];
+                  BlockPos pos = new BlockPos((int) Math.floor(m[0]), (int) Math.floor(m[1]), (int) Math.floor(m[2]));
+                  if (!w.isChunkLoaded(pos)) return true;
+
+                  w.spawnParticles(ParticleTypes.FLAME, m[0], m[1], m[2], 4, 0.3, 0.3, 0.3, 0.02);
+                  w.spawnParticles(ParticleTypes.LARGE_SMOKE, m[0], m[1] + 0.5, m[2], 2, 0.3, 0.3, 0.3, 0.01);
+
+                  int top = w.getTopY(Heightmap.Type.MOTION_BLOCKING, pos.getX(), pos.getZ());
+                  if (m[1] <= top + 1) {
+                      World.ExplosionSourceType type = config.destroy_blocks
+                              ? World.ExplosionSourceType.TNT
+                              : World.ExplosionSourceType.NONE;
+                      w.createExplosion(null, m[0], top + 1, m[2], 3.0f, true, type);
+                      return true;
+                  }
+                  return false;
+              }
+
+              /** Badai petir: cuaca petir ditambah sambaran di sekitar pemain. */
+              static class StormTask implements Task {
+                  private final UUID id;
+                  private int ticks = 600;
+                  private int next = 20;
+
+                  StormTask(UUID id) {
+                      this.id = id;
+                  }
+
+                  @Override
+                  public boolean tick(MinecraftServer server) {
+                      ServerPlayerEntity p = server.getPlayerManager().getPlayer(id);
+                      if (p == null || ticks-- <= 0) return true;
+                      if (ticks == 599) {
+                          p.sendMessage(Text.literal("Badai petir datang!").formatted(Formatting.YELLOW), true);
+                      }
+                      if (--next <= 0) {
+                          next = 15 + RNG.nextInt(25);
+                          strike(p.getServerWorld(), p);
+                      }
+                      return false;
+                  }
+
+                  private void strike(ServerWorld w, ServerPlayerEntity p) {
+                      int x = (int) Math.floor(p.getX()) + RNG.nextInt(41) - 20;
+                      int z = (int) Math.floor(p.getZ()) + RNG.nextInt(41) - 20;
+                      if (!w.isChunkLoaded(new BlockPos(x, (int) p.getY(), z))) return;
+                      int top = w.getTopY(Heightmap.Type.MOTION_BLOCKING, x, z);
+                      BlockPos pos = new BlockPos(x, top, z);
+                      LightningEntity bolt = EntityType.LIGHTNING_BOLT.create(w);
+                      if (bolt != null) {
+                          bolt.refreshPositionAfterTeleport(Vec3d.ofBottomCenter(pos));
+                          w.spawnEntity(bolt);
+                      }
+                  }
+              }
+
+              // ------------------------------------------------------------------
+              // Config
+              // ------------------------------------------------------------------
+
+              private static void loadConfig() {
+                  Path path = FabricLoader.getInstance().getConfigDir().resolve("bencana.json");
+                  try {
+                      if (Files.exists(path)) {
+                          Config loaded = GSON.fromJson(Files.readString(path), Config.class);
+                          if (loaded != null) config = loaded;
+                      } else {
+                          Files.writeString(path, GSON.toJson(config));
+                      }
+                  } catch (IOException e) {
+                      System.err.println("[Bencana] Gagal membaca config: " + e.getMessage());
+                  }
+              }
+          }
+          __EOF__
+
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.5
+      - name: Build
+        run: gradle build --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bencana-jar
+          path: build/libs/bencana-*.jar
