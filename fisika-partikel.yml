@@ -1,0 +1,589 @@
+name: fisika-partikel
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/fisika-partikel.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Tulis proyek mod
+        run: |
+          mkdir -p "$(dirname settings.gradle)"
+          cat > settings.gradle <<'__EOF__'
+          pluginManagement {
+              repositories {
+                  maven {
+                      name = 'Fabric'
+                      url = 'https://maven.fabricmc.net/'
+                  }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          __EOF__
+          mkdir -p "$(dirname gradle.properties)"
+          cat > gradle.properties <<'__EOF__'
+          org.gradle.jvmargs=-Xmx2G
+          org.gradle.parallel=true
+
+          # Minecraft 1.20.1 + Fabric
+          minecraft_version=1.20.1
+          yarn_mappings=1.20.1+build.10
+          loader_version=0.15.11
+          fabric_version=0.92.2+1.20.1
+
+          mod_version=1.3.0
+          maven_group=id.bos
+          archives_base_name=fisika
+          __EOF__
+          mkdir -p "$(dirname build.gradle)"
+          cat > build.gradle <<'__EOF__'
+          plugins {
+              id 'fabric-loom' version '1.5-SNAPSHOT'
+          }
+
+          version = project.mod_version
+          group = project.maven_group
+
+          base {
+              archivesName = project.archives_base_name
+          }
+
+          repositories {
+          }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+          }
+
+          processResources {
+              inputs.property "version", project.version
+              filesMatching("fabric.mod.json") {
+                  expand "version": project.version
+              }
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              it.options.release = 17
+              it.options.encoding = "UTF-8"
+          }
+
+          java {
+              sourceCompatibility = JavaVersion.VERSION_17
+              targetCompatibility = JavaVersion.VERSION_17
+          }
+          __EOF__
+          mkdir -p "$(dirname src/main/resources/fabric.mod.json)"
+          cat > src/main/resources/fabric.mod.json <<'__EOF__'
+          {
+            "schemaVersion": 1,
+            "id": "fisika",
+            "version": "${version}",
+            "name": "Fisika",
+            "description": "Fisika bangunan dan air: bangunan runtuh bila terputus dari tanah, arus menyapu, air mengikis, armor berat menyulitkan menyelam.",
+            "authors": ["Bos"],
+            "license": "MIT",
+            "environment": "*",
+            "entrypoints": {
+              "main": ["id.bos.fisika.FisikaMod"]
+            },
+            "mixins": ["fisika.mixins.json"],
+            "depends": {
+              "fabricloader": ">=0.15.0",
+              "minecraft": "1.20.1",
+              "java": ">=17",
+              "fabric-api": "*"
+            }
+          }
+          __EOF__
+          mkdir -p "$(dirname src/main/resources/fisika.mixins.json)"
+          cat > src/main/resources/fisika.mixins.json <<'__EOF__'
+          {
+            "required": true,
+            "minVersion": "0.8",
+            "package": "id.bos.fisika.mixin",
+            "compatibilityLevel": "JAVA_17",
+            "client": [
+              "ItemEntityRendererMixin"
+            ],
+            "injectors": {
+              "defaultRequire": 0
+            }
+          }
+          __EOF__
+          mkdir -p "$(dirname src/main/java/id/bos/fisika/FisikaMod.java)"
+          cat > src/main/java/id/bos/fisika/FisikaMod.java <<'__EOF__'
+          package id.bos.fisika;
+
+          import java.io.IOException;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.util.ArrayDeque;
+          import java.util.ArrayList;
+          import java.util.Comparator;
+          import java.util.HashSet;
+          import java.util.List;
+          import java.util.Set;
+          import java.util.UUID;
+
+          import com.google.gson.Gson;
+          import com.google.gson.GsonBuilder;
+
+          import net.fabricmc.api.ModInitializer;
+          import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+          import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+          import net.fabricmc.fabric.api.event.player.PlayerBlockBreakEvents;
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.block.BlockState;
+          import net.minecraft.block.Blocks;
+          import net.minecraft.block.entity.BlockEntity;
+          import net.minecraft.entity.Entity;
+          import net.minecraft.entity.FallingBlockEntity;
+          import net.minecraft.entity.ItemEntity;
+          import net.minecraft.entity.LivingEntity;
+          import net.minecraft.entity.effect.StatusEffects;
+          import net.minecraft.entity.player.PlayerEntity;
+          import net.minecraft.fluid.FluidState;
+          import net.minecraft.item.ArmorItem;
+          import net.minecraft.item.ArmorMaterial;
+          import net.minecraft.item.ArmorMaterials;
+          import net.minecraft.item.ItemStack;
+          import net.minecraft.particle.BlockStateParticleEffect;
+          import net.minecraft.particle.ParticleTypes;
+          import net.minecraft.registry.tag.BlockTags;
+          import net.minecraft.registry.tag.FluidTags;
+          import net.minecraft.server.MinecraftServer;
+          import net.minecraft.server.command.CommandManager;
+          import net.minecraft.server.network.ServerPlayerEntity;
+          import net.minecraft.server.world.ServerWorld;
+          import net.minecraft.sound.SoundCategory;
+          import net.minecraft.sound.SoundEvents;
+          import net.minecraft.text.Text;
+          import net.minecraft.util.math.BlockPos;
+          import net.minecraft.util.math.Box;
+          import net.minecraft.util.math.Direction;
+          import net.minecraft.util.math.Vec3d;
+          import net.minecraft.world.World;
+
+          /**
+           * Fisika bangunan dan air (ringan).
+           *
+           * Bangunan: kalau gugusan blok padat tidak tersambung lagi ke tanah setelah
+           * sebuah blok dihancurkan, seluruh gugusan runtuh menjadi blok jatuh, lengkap
+           * dengan debu dan pecahan.
+           *
+           * Air: arus menyapu item dan mob, air mengalir mengikis pasir, kerikil, dan
+           * tanah, armor logam menyulitkan menyelam, dan ada percikan saat blok jatuh
+           * ke air serta busa di dasar air terjun.
+           *
+           * Tampilan: item yang jatuh tergeletak datar di tanah (lihat mixin klien).
+           */
+          public class FisikaMod implements ModInitializer {
+
+              public static class Config {
+                  public boolean enabled = true;
+                  /** Gugusan lebih besar dari ini dianggap stabil (tidak diperiksa). */
+                  public int max_blocks = 300;
+                  /** Blok jatuh melukai makhluk yang tertimpa. */
+                  public boolean hurt_entities = true;
+
+                  /** Saklar semua fitur air. */
+                  public boolean water_enabled = true;
+                  /** Kekuatan arus yang menyapu item dan mob (0 = mati). */
+                  public double current_strength = 0.04;
+                  /** Air yang mengalir mengikis pasir, kerikil, dan tanah. */
+                  public boolean erosion_enabled = true;
+                  /** Peluang erosi tiap pemeriksaan (0.0 sampai 1.0). */
+                  public double erosion_chance = 0.03;
+                  /** Tambahan lapar per tick per bobot armor saat menyelam. */
+                  public double armor_exhaustion = 0.003;
+                  /** Tambahan napas terkuras per tick per bobot armor saat menyelam. */
+                  public double armor_air_drain = 0.2;
+
+                  /** Item yang jatuh tergeletak datar di tanah (sisi pemain). */
+                  public boolean flat_items = true;
+                  /** Debu dan pecahan saat bangunan runtuh. */
+                  public boolean dust_effects = true;
+                  /** Percikan saat blok jatuh ke air, busa di dasar air terjun, riak arus. */
+                  public boolean water_effects = true;
+
+                  /** Partikel pecahan tambahan saat pemain menghancurkan blok. */
+                  public boolean break_particles = true;
+                  /** Jumlah pecahan per blok (makin banyak makin berat). */
+                  public int break_particle_count = 12;
+              }
+
+              private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+              private static final java.util.Random RNG = new java.util.Random();
+
+              public static Config config = new Config();
+              private static int tickCounter = 0;
+              private static final Set<UUID> SPLASHED = new HashSet<>();
+
+              @Override
+              public void onInitialize() {
+                  loadConfig();
+
+                  PlayerBlockBreakEvents.AFTER.register(FisikaMod::afterBreak);
+                  ServerTickEvents.END_SERVER_TICK.register(FisikaMod::onServerTick);
+
+                  // /fisika -> nyalakan atau matikan fisika
+                  CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) ->
+                          dispatcher.register(CommandManager.literal("fisika").executes(ctx -> {
+                              config.enabled = !config.enabled;
+                              String status = config.enabled ? "menyala" : "mati";
+                              ctx.getSource().sendFeedback(() -> Text.literal("Fisika: " + status), false);
+                              return 1;
+                          })));
+              }
+
+              // ------------------------------------------------------------------
+              // Fisika bangunan
+              // ------------------------------------------------------------------
+
+              private static void afterBreak(World world, PlayerEntity player, BlockPos pos, BlockState state,
+                                             BlockEntity blockEntity) {
+                  if (!config.enabled) return;
+                  if (!(world instanceof ServerWorld)) return;
+                  ServerWorld sw = (ServerWorld) world;
+
+                  // Pecahan tambahan di samping partikel bawaan Minecraft
+                  if (config.break_particles && config.break_particle_count > 0 && !state.isAir()) {
+                      double x = pos.getX() + 0.5;
+                      double y = pos.getY() + 0.5;
+                      double z = pos.getZ() + 0.5;
+                      sw.spawnParticles(new BlockStateParticleEffect(ParticleTypes.BLOCK, state),
+                              x, y, z, Math.min(config.break_particle_count, 60), 0.35, 0.35, 0.35, 0.15);
+                      sw.spawnParticles(ParticleTypes.CLOUD, x, y, z, 2, 0.3, 0.3, 0.3, 0.02);
+                  }
+
+                  checkAround(sw, pos);
+              }
+
+              /** Periksa blok padat di sekeliling posisi yang baru kosong. */
+              private static void checkAround(ServerWorld sw, BlockPos pos) {
+                  Set<BlockPos> stable = new HashSet<>();
+                  for (Direction d : Direction.values()) {
+                      BlockPos start = pos.offset(d);
+                      if (stable.contains(start) || !participates(sw, start)) continue;
+                      checkAndCollapse(sw, start, stable);
+                  }
+              }
+
+              private static void checkAndCollapse(ServerWorld world, BlockPos start, Set<BlockPos> stable) {
+                  Set<BlockPos> comp = new HashSet<>();
+                  ArrayDeque<BlockPos> queue = new ArrayDeque<>();
+                  comp.add(start);
+                  queue.add(start);
+                  boolean anchored = false;
+
+                  while (!queue.isEmpty() && !anchored) {
+                      BlockPos p = queue.poll();
+                      if (isAnchor(world, p, world.getBlockState(p))) {
+                          anchored = true;
+                          break;
+                      }
+                      if (comp.size() > config.max_blocks) {
+                          anchored = true;
+                          break;
+                      }
+                      for (Direction d : Direction.values()) {
+                          BlockPos nb = p.offset(d);
+                          if (comp.contains(nb)) continue;
+                          if (!world.isChunkLoaded(nb)) {
+                              anchored = true;
+                              break;
+                          }
+                          if (participates(world, nb)) {
+                              comp.add(nb);
+                              queue.add(nb);
+                          }
+                      }
+                  }
+
+                  if (anchored) {
+                      stable.addAll(comp);
+                      return;
+                  }
+                  collapse(world, comp);
+              }
+
+              /** Blok padat yang ikut dihitung sebagai bagian dari gugusan. */
+              private static boolean participates(ServerWorld world, BlockPos p) {
+                  BlockState s = world.getBlockState(p);
+                  if (s.isAir() || !s.getFluidState().isEmpty()) return false;
+                  if (s.isIn(BlockTags.LEAVES)) return false;
+                  return s.isSolidBlock(world, p);
+              }
+
+              /** Blok alami yang dianggap menempel ke tanah. */
+              private static boolean isAnchor(ServerWorld world, BlockPos p, BlockState s) {
+                  return s.isIn(BlockTags.DIRT)
+                          || s.isIn(BlockTags.BASE_STONE_OVERWORLD)
+                          || s.isIn(BlockTags.BASE_STONE_NETHER)
+                          || s.isOf(Blocks.END_STONE)
+                          || s.isOf(Blocks.TERRACOTTA)
+                          || s.isOf(Blocks.CLAY)
+                          || s.isOf(Blocks.SNOW_BLOCK)
+                          || s.getHardness(world, p) < 0;
+              }
+
+              private static void collapse(ServerWorld world, Set<BlockPos> comp) {
+                  List<BlockPos> list = new ArrayList<>(comp);
+                  list.sort(Comparator.comparingInt(BlockPos::getY));
+
+                  int shown = 0;
+                  for (BlockPos p : list) {
+                      BlockState s = world.getBlockState(p);
+                      if (s.isAir()) continue;
+
+                      // Debu dan pecahan (dibatasi supaya ringan)
+                      if (config.dust_effects && shown < 60) {
+                          shown++;
+                          world.spawnParticles(new BlockStateParticleEffect(ParticleTypes.BLOCK, s),
+                                  p.getX() + 0.5, p.getY() + 0.5, p.getZ() + 0.5, 6, 0.3, 0.3, 0.3, 0.05);
+                          if (shown % 2 == 0) {
+                              world.spawnParticles(ParticleTypes.CLOUD,
+                                      p.getX() + 0.5, p.getY() + 0.5, p.getZ() + 0.5, 1, 0.3, 0.3, 0.3, 0.02);
+                          }
+                      }
+
+                      FallingBlockEntity fb = FallingBlockEntity.spawnFromBlock(world, p, s);
+                      if (config.hurt_entities) fb.setHurtEntities(2.0f, 40);
+                      fb.setVelocity((RNG.nextDouble() - 0.5) * 0.12, 0.0, (RNG.nextDouble() - 0.5) * 0.12);
+                  }
+
+                  if (!list.isEmpty()) {
+                      world.playSound(null, list.get(0), SoundEvents.ENTITY_GENERIC_EXPLODE, SoundCategory.BLOCKS, 0.8f, 0.6f);
+                  }
+              }
+
+              // ------------------------------------------------------------------
+              // Fisika air
+              // ------------------------------------------------------------------
+
+              private static void onServerTick(MinecraftServer server) {
+                  if (!config.enabled || !config.water_enabled) return;
+                  tickCounter++;
+                  if (tickCounter % 600 == 0) SPLASHED.clear();
+
+                  for (ServerPlayerEntity p : server.getPlayerManager().getPlayerList()) {
+                      if (p.isSpectator()) continue;
+                      ServerWorld w = p.getServerWorld();
+                      if (!p.isCreative()) armorStrain(p);
+                      if (tickCounter % 2 == 0) currents(w, p);
+                      if (tickCounter % 20 == 0) erode(w, p);
+                      if (config.water_effects) {
+                          if (tickCounter % 2 == 0) splashFallingBlocks(w, p);
+                          if (tickCounter % 10 == 0) foam(w, p);
+                      }
+                  }
+              }
+
+              private static double armorWeight(ItemStack stack) {
+                  if (!(stack.getItem() instanceof ArmorItem)) return 0.0;
+                  ArmorMaterial m = ((ArmorItem) stack.getItem()).getMaterial();
+                  if (m == ArmorMaterials.LEATHER || m == ArmorMaterials.TURTLE) return 0.0;
+                  if (m == ArmorMaterials.NETHERITE) return 1.5;
+                  return 1.0;
+              }
+
+              /** Armor logam membuat pemain lebih cepat lapar dan kehabisan napas saat menyelam. */
+              private static void armorStrain(ServerPlayerEntity p) {
+                  if (!p.isSubmergedIn(FluidTags.WATER)) return;
+                  if (p.hasStatusEffect(StatusEffects.WATER_BREATHING)) return;
+
+                  double weight = 0.0;
+                  for (ItemStack s : p.getArmorItems()) weight += armorWeight(s);
+                  if (weight <= 0.0) return;
+
+                  p.addExhaustion((float) (weight * config.armor_exhaustion));
+                  int extra = (int) Math.round(weight * config.armor_air_drain);
+                  if (extra > 0 && p.getAir() > -19) {
+                      p.setAir(Math.max(-19, p.getAir() - extra));
+                  }
+              }
+
+              /** Arus air yang mengalir menyapu item dan mob di sekitar pemain. */
+              private static void currents(ServerWorld w, ServerPlayerEntity p) {
+                  if (config.current_strength <= 0.0) return;
+                  Box box = p.getBoundingBox().expand(24.0);
+                  List<Entity> found = w.getOtherEntities(p, box,
+                          e -> (e instanceof ItemEntity || e instanceof LivingEntity)
+                                  && !(e instanceof PlayerEntity)
+                                  && e.isTouchingWater());
+
+                  for (Entity e : found) {
+                      BlockPos bp = e.getBlockPos();
+                      FluidState fs = w.getFluidState(bp);
+                      if (fs.isEmpty() || !fs.isIn(FluidTags.WATER) || fs.isStill()) continue;
+                      Vec3d flow = fs.getVelocity(w, bp);
+                      e.addVelocity(flow.x * config.current_strength, 0.0, flow.z * config.current_strength);
+                      e.velocityModified = true;
+
+                      // Riak kecil di sekitar benda yang tersapu arus
+                      if (config.water_effects && tickCounter % 6 == 0) {
+                          w.spawnParticles(ParticleTypes.SPLASH, e.getX(), e.getY() + 0.1, e.getZ(), 2, 0.15, 0.0, 0.15, 0.02);
+                      }
+                  }
+              }
+
+              private static boolean isErodible(BlockState s) {
+                  return s.isIn(BlockTags.SAND) || s.isOf(Blocks.GRAVEL) || s.isOf(Blocks.DIRT);
+              }
+
+              private static boolean touchesFlowingWater(ServerWorld w, BlockPos pos) {
+                  for (Direction d : Direction.values()) {
+                      FluidState fs = w.getFluidState(pos.offset(d));
+                      if (fs.isIn(FluidTags.WATER) && !fs.isStill()) return true;
+                  }
+                  return false;
+              }
+
+              /** Air mengalir mengikis pasir, kerikil, dan tanah di dekat pemain. */
+              private static void erode(ServerWorld w, ServerPlayerEntity p) {
+                  if (!config.erosion_enabled) return;
+                  BlockPos center = p.getBlockPos();
+
+                  for (int i = 0; i < 24; i++) {
+                      BlockPos pos = center.add(RNG.nextInt(41) - 20, RNG.nextInt(17) - 8, RNG.nextInt(41) - 20);
+                      if (!w.isChunkLoaded(pos)) continue;
+                      if (!isErodible(w.getBlockState(pos))) continue;
+                      if (!touchesFlowingWater(w, pos)) continue;
+                      if (RNG.nextDouble() >= config.erosion_chance) continue;
+
+                      w.spawnParticles(ParticleTypes.SPLASH, pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5,
+                              8, 0.3, 0.3, 0.3, 0.1);
+                      w.breakBlock(pos, false);
+                      checkAround(w, pos);
+                  }
+              }
+
+              /** Percikan dan gelembung saat blok jatuh menyentuh air (sekali per blok). */
+              private static void splashFallingBlocks(ServerWorld w, ServerPlayerEntity p) {
+                  Box box = p.getBoundingBox().expand(32.0);
+                  List<FallingBlockEntity> blocks = w.getEntitiesByClass(FallingBlockEntity.class, box,
+                          e -> e.isTouchingWater());
+
+                  for (FallingBlockEntity fb : blocks) {
+                      if (!SPLASHED.add(fb.getUuid())) continue;
+                      w.spawnParticles(ParticleTypes.SPLASH, fb.getX(), fb.getY() + 0.5, fb.getZ(), 20, 0.4, 0.2, 0.4, 0.2);
+                      w.spawnParticles(ParticleTypes.BUBBLE, fb.getX(), fb.getY(), fb.getZ(), 10, 0.4, 0.3, 0.4, 0.1);
+                      w.playSound(null, fb.getBlockPos(), SoundEvents.ENTITY_GENERIC_SPLASH, SoundCategory.BLOCKS, 0.8f, 0.8f);
+                  }
+              }
+
+              /** Busa dan percikan di dasar air terjun di dekat pemain. */
+              private static void foam(ServerWorld w, ServerPlayerEntity p) {
+                  BlockPos center = p.getBlockPos();
+
+                  for (int i = 0; i < 12; i++) {
+                      BlockPos pos = center.add(RNG.nextInt(41) - 20, RNG.nextInt(17) - 8, RNG.nextInt(41) - 20);
+                      if (!w.isChunkLoaded(pos)) continue;
+                      FluidState fs = w.getFluidState(pos);
+                      if (!fs.isIn(FluidTags.WATER) || fs.isStill()) continue;
+                      if (!w.getFluidState(pos.up()).isIn(FluidTags.WATER)) continue;
+                      if (w.getBlockState(pos.down()).isAir()) continue;
+
+                      w.spawnParticles(ParticleTypes.SPLASH, pos.getX() + 0.5, pos.getY() + 0.8, pos.getZ() + 0.5,
+                              6, 0.3, 0.1, 0.3, 0.1);
+                      w.spawnParticles(ParticleTypes.CLOUD, pos.getX() + 0.5, pos.getY() + 1.0, pos.getZ() + 0.5,
+                              1, 0.3, 0.1, 0.3, 0.01);
+                  }
+              }
+
+              // ------------------------------------------------------------------
+              // Config
+              // ------------------------------------------------------------------
+
+              private static void loadConfig() {
+                  Path path = FabricLoader.getInstance().getConfigDir().resolve("fisika.json");
+                  try {
+                      if (Files.exists(path)) {
+                          Config loaded = GSON.fromJson(Files.readString(path), Config.class);
+                          if (loaded != null) config = loaded;
+                      } else {
+                          Files.writeString(path, GSON.toJson(config));
+                      }
+                  } catch (IOException e) {
+                      System.err.println("[Fisika] Gagal membaca config: " + e.getMessage());
+                  }
+              }
+          }
+          __EOF__
+          mkdir -p "$(dirname src/main/java/id/bos/fisika/mixin/ItemEntityRendererMixin.java)"
+          cat > src/main/java/id/bos/fisika/mixin/ItemEntityRendererMixin.java <<'__EOF__'
+          package id.bos.fisika.mixin;
+
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          import id.bos.fisika.FisikaMod;
+          import net.minecraft.client.render.VertexConsumerProvider;
+          import net.minecraft.client.render.entity.ItemEntityRenderer;
+          import net.minecraft.client.util.math.MatrixStack;
+          import net.minecraft.entity.ItemEntity;
+          import net.minecraft.item.BlockItem;
+          import net.minecraft.util.math.MathHelper;
+          import net.minecraft.util.math.RotationAxis;
+
+          @Mixin(ItemEntityRenderer.class)
+          public abstract class ItemEntityRendererMixin {
+
+              private static final String RENDER =
+                      "render(Lnet/minecraft/entity/ItemEntity;FFLnet/minecraft/client/util/math/MatrixStack;"
+                              + "Lnet/minecraft/client/render/VertexConsumerProvider;I)V";
+
+              /** Item datar (bukan blok) tergeletak di tanah, tanpa berputar dan naik-turun. */
+              private static boolean fisika$shouldFlat(ItemEntity entity) {
+                  return FisikaMod.config.flat_items && !(entity.getStack().getItem() instanceof BlockItem);
+              }
+
+              @Inject(method = RENDER, at = @At("HEAD"))
+              private void fisika$flatStart(ItemEntity entity, float yaw, float tickDelta, MatrixStack matrices,
+                                            VertexConsumerProvider vertexConsumers, int light, CallbackInfo ci) {
+                  if (!fisika$shouldFlat(entity)) return;
+
+                  // Naik-turun dan putaran bawaan dihitung ulang supaya bisa dibatalkan.
+                  float bob = MathHelper.sin((entity.getItemAge() + tickDelta) / 10.0f + entity.uniqueOffset) * 0.1f + 0.1f;
+                  float spin = entity.getRotation(tickDelta);
+                  float facing = (entity.getId() * 47) % 360;
+
+                  matrices.push();
+                  matrices.translate(0.0, 0.02, 0.0);
+                  matrices.multiply(RotationAxis.POSITIVE_Y.rotationDegrees(facing));
+                  matrices.multiply(RotationAxis.POSITIVE_X.rotationDegrees(-90.0f));
+                  matrices.multiply(RotationAxis.POSITIVE_Y.rotation(-spin));
+                  matrices.translate(0.0, -(bob + 0.125), 0.0);
+              }
+
+              @Inject(method = RENDER, at = @At("RETURN"))
+              private void fisika$flatEnd(ItemEntity entity, float yaw, float tickDelta, MatrixStack matrices,
+                                          VertexConsumerProvider vertexConsumers, int light, CallbackInfo ci) {
+                  if (!fisika$shouldFlat(entity)) return;
+                  matrices.pop();
+              }
+          }
+          __EOF__
+
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.5
+      - name: Build
+        run: gradle build --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fisika-jar
+          path: build/libs/fisika-*.jar
