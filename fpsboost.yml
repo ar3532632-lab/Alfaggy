@@ -1,0 +1,225 @@
+name: fpsboost
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/fpsboost.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Tulis proyek mod
+        run: |
+          mkdir -p "$(dirname settings.gradle)"
+          cat > settings.gradle <<'__EOF__'
+          pluginManagement {
+              repositories {
+                  maven {
+                      name = 'Fabric'
+                      url = 'https://maven.fabricmc.net/'
+                  }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          __EOF__
+          mkdir -p "$(dirname gradle.properties)"
+          cat > gradle.properties <<'__EOF__'
+          org.gradle.jvmargs=-Xmx2G
+          org.gradle.parallel=true
+
+          # Minecraft 1.20.1 + Fabric
+          minecraft_version=1.20.1
+          yarn_mappings=1.20.1+build.10
+          loader_version=0.15.11
+          fabric_version=0.92.2+1.20.1
+
+          mod_version=1.0.0
+          maven_group=id.bos
+          archives_base_name=fpsboost
+          __EOF__
+          mkdir -p "$(dirname build.gradle)"
+          cat > build.gradle <<'__EOF__'
+          plugins {
+              id 'fabric-loom' version '1.5-SNAPSHOT'
+          }
+
+          version = project.mod_version
+          group = project.maven_group
+
+          base {
+              archivesName = project.archives_base_name
+          }
+
+          repositories {
+          }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+          }
+
+          processResources {
+              inputs.property "version", project.version
+              filesMatching("fabric.mod.json") {
+                  expand "version": project.version
+              }
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              it.options.release = 17
+              it.options.encoding = "UTF-8"
+          }
+
+          java {
+              sourceCompatibility = JavaVersion.VERSION_17
+              targetCompatibility = JavaVersion.VERSION_17
+          }
+          __EOF__
+          mkdir -p "$(dirname src/main/resources/fabric.mod.json)"
+          cat > src/main/resources/fabric.mod.json <<'__EOF__'
+          {
+            "schemaVersion": 1,
+            "id": "fpsboost",
+            "version": "${version}",
+            "name": "FPS Boost",
+            "description": "Atur grafik ringan otomatis dan sesuaikan jarak render agar FPS stabil.",
+            "authors": ["Bos"],
+            "license": "MIT",
+            "environment": "client",
+            "entrypoints": {
+              "client": ["id.bos.fpsboost.FpsBoostMod"]
+            },
+            "depends": {
+              "fabricloader": ">=0.15.0",
+              "minecraft": "1.20.1",
+              "java": ">=17",
+              "fabric-api": "*"
+            }
+          }
+          __EOF__
+          mkdir -p "$(dirname src/main/java/id/bos/fpsboost/FpsBoostMod.java)"
+          cat > src/main/java/id/bos/fpsboost/FpsBoostMod.java <<'__EOF__'
+          package id.bos.fpsboost;
+
+          import java.io.IOException;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+
+          import com.google.gson.Gson;
+          import com.google.gson.GsonBuilder;
+
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.option.CloudRenderMode;
+          import net.minecraft.client.option.GameOptions;
+          import net.minecraft.client.option.GraphicsMode;
+          import net.minecraft.client.option.ParticlesMode;
+          import net.minecraft.text.Text;
+
+          public class FpsBoostMod implements ClientModInitializer {
+
+              public static class Config {
+                  public int target_fps = 50;
+                  public int min_render_distance = 4;
+                  public int max_render_distance = 12;
+                  public int adjust_every_seconds = 5;
+                  public boolean apply_low_preset = true;
+                  public boolean show_messages = true;
+              }
+
+              private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+
+              private Config config = new Config();
+              private int tickCounter = 0;
+              private boolean presetApplied = false;
+
+              @Override
+              public void onInitializeClient() {
+                  loadConfig();
+                  ClientTickEvents.END_CLIENT_TICK.register(this::onTick);
+              }
+
+              private void onTick(MinecraftClient client) {
+                  if (client.world == null || client.player == null) {
+                      tickCounter = 0;
+                      return;
+                  }
+
+                  GameOptions options = client.options;
+
+                  if (!presetApplied && config.apply_low_preset) {
+                      applyLowPreset(options);
+                      presetApplied = true;
+                  }
+
+                  tickCounter++;
+                  if (tickCounter < Math.max(1, config.adjust_every_seconds) * 20) return;
+                  tickCounter = 0;
+
+                  int fps = client.getCurrentFps();
+                  int view = options.getViewDistance().getValue();
+                  int newView = view;
+
+                  if (fps < config.target_fps - 5 && view > config.min_render_distance) {
+                      newView = view - 1;
+                  } else if (fps > config.target_fps + 15 && view < config.max_render_distance) {
+                      newView = view + 1;
+                  }
+
+                  newView = Math.max(config.min_render_distance, Math.min(config.max_render_distance, newView));
+
+                  if (newView != view) {
+                      options.getViewDistance().setValue(newView);
+                      if (config.show_messages) {
+                          client.player.sendMessage(
+                                  Text.literal("FPS Boost: jarak render " + newView + " (FPS " + fps + ")"), true);
+                      }
+                  }
+              }
+
+              private void applyLowPreset(GameOptions options) {
+                  options.getGraphicsMode().setValue(GraphicsMode.FAST);
+                  options.getParticles().setValue(ParticlesMode.MINIMAL);
+                  options.getCloudRenderMode().setValue(CloudRenderMode.OFF);
+                  options.getAo().setValue(false);
+                  options.getBiomeBlendRadius().setValue(0);
+                  options.getEntityShadows().setValue(false);
+                  options.getEntityDistanceScaling().setValue(0.5);
+                  options.getSimulationDistance().setValue(Math.min(options.getSimulationDistance().getValue(), 6));
+              }
+
+              private void loadConfig() {
+                  Path path = FabricLoader.getInstance().getConfigDir().resolve("fpsboost.json");
+                  try {
+                      if (Files.exists(path)) {
+                          Config loaded = GSON.fromJson(Files.readString(path), Config.class);
+                          if (loaded != null) config = loaded;
+                      } else {
+                          Files.writeString(path, GSON.toJson(config));
+                      }
+                  } catch (IOException e) {
+                      System.err.println("[FPS Boost] Gagal membaca config: " + e.getMessage());
+                  }
+              }
+          }
+          __EOF__
+
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.5
+      - name: Build
+        run: gradle build --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fpsboost-jar
+          path: build/libs/fpsboost-*.jar
