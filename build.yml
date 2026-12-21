@@ -1,0 +1,458 @@
+name: build
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Tulis proyek mod
+        run: |
+          mkdir -p "$(dirname settings.gradle)"
+          cat > settings.gradle <<'__EOF__'
+          pluginManagement {
+              repositories {
+                  maven {
+                      name = 'Fabric'
+                      url = 'https://maven.fabricmc.net/'
+                  }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          __EOF__
+          mkdir -p "$(dirname gradle.properties)"
+          cat > gradle.properties <<'__EOF__'
+          org.gradle.jvmargs=-Xmx2G
+          org.gradle.parallel=true
+
+          # Minecraft 1.20.1 + Fabric
+          minecraft_version=1.20.1
+          yarn_mappings=1.20.1+build.10
+          loader_version=0.15.11
+          fabric_version=0.92.2+1.20.1
+
+          mod_version=1.0.0
+          maven_group=id.bos
+          archives_base_name=pendamping
+          __EOF__
+          mkdir -p "$(dirname build.gradle)"
+          cat > build.gradle <<'__EOF__'
+          plugins {
+              id 'fabric-loom' version '1.5-SNAPSHOT'
+          }
+
+          version = project.mod_version
+          group = project.maven_group
+
+          base {
+              archivesName = project.archives_base_name
+          }
+
+          repositories {
+          }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+          }
+
+          processResources {
+              inputs.property "version", project.version
+              filesMatching("fabric.mod.json") {
+                  expand "version": project.version
+              }
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              it.options.release = 17
+              it.options.encoding = "UTF-8"
+          }
+
+          java {
+              sourceCompatibility = JavaVersion.VERSION_17
+              targetCompatibility = JavaVersion.VERSION_17
+          }
+          __EOF__
+          mkdir -p "$(dirname src/main/resources/fabric.mod.json)"
+          cat > src/main/resources/fabric.mod.json <<'__EOF__'
+          {
+            "schemaVersion": 1,
+            "id": "pendamping",
+            "version": "${version}",
+            "name": "Pendamping",
+            "description": "Teman AI untuk mode hardcore. Ketik !pesan di chat, dia membalas dan ikut bertarung.",
+            "authors": ["Bos"],
+            "license": "MIT",
+            "environment": "*",
+            "entrypoints": {
+              "main": ["id.bos.pendamping.PendampingMod"],
+              "client": ["id.bos.pendamping.PendampingClient"]
+            },
+            "depends": {
+              "fabricloader": ">=0.15.0",
+              "minecraft": "1.20.1",
+              "java": ">=17",
+              "fabric-api": "*"
+            }
+          }
+          __EOF__
+          mkdir -p "$(dirname src/main/java/id/bos/pendamping/CompanionEntity.java)"
+          cat > src/main/java/id/bos/pendamping/CompanionEntity.java <<'__EOF__'
+          package id.bos.pendamping;
+
+          import java.util.EnumSet;
+          import java.util.UUID;
+
+          import net.minecraft.entity.EntityType;
+          import net.minecraft.entity.ai.goal.ActiveTargetGoal;
+          import net.minecraft.entity.ai.goal.Goal;
+          import net.minecraft.entity.ai.goal.LookAtEntityGoal;
+          import net.minecraft.entity.ai.goal.MeleeAttackGoal;
+          import net.minecraft.entity.ai.goal.RevengeGoal;
+          import net.minecraft.entity.ai.goal.SwimGoal;
+          import net.minecraft.entity.ai.goal.WanderAroundFarGoal;
+          import net.minecraft.entity.attribute.DefaultAttributeContainer;
+          import net.minecraft.entity.attribute.EntityAttributes;
+          import net.minecraft.entity.damage.DamageSource;
+          import net.minecraft.entity.mob.HostileEntity;
+          import net.minecraft.entity.mob.PathAwareEntity;
+          import net.minecraft.entity.player.PlayerEntity;
+          import net.minecraft.nbt.NbtCompound;
+          import net.minecraft.server.network.ServerPlayerEntity;
+          import net.minecraft.text.Text;
+          import net.minecraft.world.World;
+
+          public class CompanionEntity extends PathAwareEntity {
+              private UUID ownerUuid;
+
+              public CompanionEntity(EntityType<? extends PathAwareEntity> type, World world) {
+                  super(type, world);
+                  this.setPersistent();
+                  this.setCustomName(Text.literal("Pendamping"));
+                  this.setCustomNameVisible(true);
+              }
+
+              public static DefaultAttributeContainer.Builder createAttributes() {
+                  return PathAwareEntity.createMobAttributes()
+                          .add(EntityAttributes.GENERIC_MAX_HEALTH, 40.0)
+                          .add(EntityAttributes.GENERIC_MOVEMENT_SPEED, 0.3)
+                          .add(EntityAttributes.GENERIC_ATTACK_DAMAGE, 5.0)
+                          .add(EntityAttributes.GENERIC_FOLLOW_RANGE, 32.0);
+              }
+
+              public UUID getOwnerUuid() {
+                  return ownerUuid;
+              }
+
+              public void setOwner(UUID uuid) {
+                  this.ownerUuid = uuid;
+              }
+
+              public PlayerEntity getOwner() {
+                  if (ownerUuid == null) return null;
+                  return this.getWorld().getPlayerByUuid(ownerUuid);
+              }
+
+              @Override
+              protected void initGoals() {
+                  this.goalSelector.add(1, new SwimGoal(this));
+                  this.goalSelector.add(2, new MeleeAttackGoal(this, 1.2, true));
+                  this.goalSelector.add(3, new FollowOwnerSimpleGoal(this));
+                  this.goalSelector.add(4, new WanderAroundFarGoal(this, 0.8));
+                  this.goalSelector.add(5, new LookAtEntityGoal(this, PlayerEntity.class, 8.0f));
+                  this.targetSelector.add(1, new RevengeGoal(this));
+                  this.targetSelector.add(2, new ActiveTargetGoal<>(this, HostileEntity.class, true));
+              }
+
+              @Override
+              public void writeCustomDataToNbt(NbtCompound nbt) {
+                  super.writeCustomDataToNbt(nbt);
+                  if (ownerUuid != null) nbt.putUuid("Owner", ownerUuid);
+              }
+
+              @Override
+              public void readCustomDataFromNbt(NbtCompound nbt) {
+                  super.readCustomDataFromNbt(nbt);
+                  if (nbt.containsUuid("Owner")) ownerUuid = nbt.getUuid("Owner");
+              }
+
+              @Override
+              public void onDeath(DamageSource source) {
+                  super.onDeath(source);
+                  if (!this.getWorld().isClient) {
+                      PlayerEntity owner = getOwner();
+                      if (owner instanceof ServerPlayerEntity sp) {
+                          sp.sendMessage(Text.literal("<Pendamping> Aku gugur, bos... Hardcore itu kejam."));
+                      }
+                  }
+              }
+
+              /** Ikuti pemilik; teleport kalau terlalu jauh. */
+              static class FollowOwnerSimpleGoal extends Goal {
+                  private final CompanionEntity mob;
+
+                  FollowOwnerSimpleGoal(CompanionEntity mob) {
+                      this.mob = mob;
+                      this.setControls(EnumSet.of(Control.MOVE));
+                  }
+
+                  @Override
+                  public boolean canStart() {
+                      PlayerEntity owner = mob.getOwner();
+                      return owner != null && mob.squaredDistanceTo(owner) > 16.0;
+                  }
+
+                  @Override
+                  public boolean shouldContinue() {
+                      PlayerEntity owner = mob.getOwner();
+                      return owner != null && mob.squaredDistanceTo(owner) > 6.0 && !mob.getNavigation().isIdle();
+                  }
+
+                  @Override
+                  public void tick() {
+                      PlayerEntity owner = mob.getOwner();
+                      if (owner == null) return;
+                      if (mob.squaredDistanceTo(owner) > 400.0) {
+                          mob.refreshPositionAndAngles(owner.getX(), owner.getY(), owner.getZ(), mob.getYaw(), 0);
+                          mob.getNavigation().stop();
+                      } else {
+                          mob.getNavigation().startMovingTo(owner, 1.2);
+                      }
+                  }
+              }
+          }
+          __EOF__
+          mkdir -p "$(dirname src/main/java/id/bos/pendamping/PendampingMod.java)"
+          cat > src/main/java/id/bos/pendamping/PendampingMod.java <<'__EOF__'
+          package id.bos.pendamping;
+
+          import java.io.IOException;
+          import java.net.URI;
+          import java.net.http.HttpClient;
+          import java.net.http.HttpRequest;
+          import java.net.http.HttpResponse;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.time.Duration;
+          import java.util.List;
+
+          import com.google.gson.Gson;
+          import com.google.gson.GsonBuilder;
+          import com.google.gson.JsonArray;
+          import com.google.gson.JsonObject;
+          import com.google.gson.JsonParser;
+
+          import net.fabricmc.api.ModInitializer;
+          import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+          import net.fabricmc.fabric.api.message.v1.ServerMessageEvents;
+          import net.fabricmc.fabric.api.object.builder.v1.entity.FabricDefaultAttributeRegistry;
+          import net.fabricmc.fabric.api.object.builder.v1.entity.FabricEntityTypeBuilder;
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.entity.EntityDimensions;
+          import net.minecraft.entity.EntityType;
+          import net.minecraft.entity.SpawnGroup;
+          import net.minecraft.entity.mob.HostileEntity;
+          import net.minecraft.registry.Registries;
+          import net.minecraft.registry.Registry;
+          import net.minecraft.server.command.CommandManager;
+          import net.minecraft.server.network.ServerPlayerEntity;
+          import net.minecraft.text.Text;
+          import net.minecraft.util.Identifier;
+
+          public class PendampingMod implements ModInitializer {
+              public static final String MOD_ID = "pendamping";
+
+              public static final EntityType<CompanionEntity> COMPANION = Registry.register(
+                      Registries.ENTITY_TYPE,
+                      new Identifier(MOD_ID, "companion"),
+                      FabricEntityTypeBuilder.create(SpawnGroup.CREATURE, CompanionEntity::new)
+                              .dimensions(EntityDimensions.fixed(0.6f, 1.8f))
+                              .build());
+
+              private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+              private static final HttpClient HTTP = HttpClient.newBuilder()
+                      .connectTimeout(Duration.ofSeconds(10))
+                      .build();
+
+              public static class Config {
+                  public String api_url = "https://api.openai.com/v1/chat/completions";
+                  public String api_key = "";
+                  public String model = "gpt-4o-mini";
+              }
+
+              private static Config config = new Config();
+
+              @Override
+              public void onInitialize() {
+                  loadConfig();
+                  FabricDefaultAttributeRegistry.register(COMPANION, CompanionEntity.createAttributes());
+
+                  // /pendamping -> munculkan teman (satu per pemain)
+                  CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) ->
+                          dispatcher.register(CommandManager.literal("pendamping").executes(ctx -> {
+                              ServerPlayerEntity player = ctx.getSource().getPlayerOrThrow();
+                              var world = player.getServerWorld();
+                              List<CompanionEntity> mine = findCompanions(player);
+                              if (!mine.isEmpty()) {
+                                  ctx.getSource().sendFeedback(() -> Text.literal("Pendamping sudah ada di dekatmu."), false);
+                                  return 1;
+                              }
+                              CompanionEntity c = COMPANION.create(world);
+                              if (c == null) return 0;
+                              c.refreshPositionAndAngles(player.getX(), player.getY(), player.getZ(), player.getYaw(), 0);
+                              c.setOwner(player.getUuid());
+                              world.spawnEntity(c);
+                              ctx.getSource().sendFeedback(
+                                      () -> Text.literal("Pendamping muncul. Ketik !pesan di chat untuk ngobrol."), false);
+                              return 1;
+                          })));
+
+                  // Chat diawali "!" -> dikirim ke AI
+                  ServerMessageEvents.CHAT_MESSAGE.register((message, sender, params) -> {
+                      String text = message.getContent().getString().trim();
+                      if (!text.startsWith("!") || text.length() < 2) return;
+                      List<CompanionEntity> mine = findCompanions(sender);
+                      if (mine.isEmpty()) return;
+                      askAi(sender, mine.get(0), text.substring(1).trim());
+                  });
+              }
+
+              private static List<CompanionEntity> findCompanions(ServerPlayerEntity player) {
+                  return player.getServerWorld().getEntitiesByClass(
+                          CompanionEntity.class,
+                          player.getBoundingBox().expand(64),
+                          c -> player.getUuid().equals(c.getOwnerUuid()) && c.isAlive());
+              }
+
+              private static void askAi(ServerPlayerEntity player, CompanionEntity companion, String userText) {
+                  if (config.api_key == null || config.api_key.isBlank()) {
+                      player.sendMessage(Text.literal("<Pendamping> Isi api_key di config/pendamping.json dulu, bos."));
+                      return;
+                  }
+
+                  // Kumpulkan konteks di thread server
+                  int hostiles = player.getServerWorld().getEntitiesByClass(
+                          HostileEntity.class, player.getBoundingBox().expand(16), e -> true).size();
+                  long timeOfDay = player.getServerWorld().getTimeOfDay() % 24000L;
+                  String context = String.format(
+                          "Nyawa pemain %.0f/20, lapar %d/20, nyawamu %.0f/40, monster dekat: %d, waktu: %s.",
+                          player.getHealth(), player.getHungerManager().getFoodLevel(), companion.getHealth(),
+                          hostiles, (timeOfDay >= 13000L && timeOfDay <= 23000L) ? "malam" : "siang");
+
+                  String system = "Kamu Pendamping, teman AI di Minecraft mode hardcore. "
+                          + "Jawab dalam bahasa Indonesia, santai, maksimal 2 kalimat pendek. "
+                          + "Beri saran bertahan hidup yang berguna. " + context;
+
+                  JsonObject body = new JsonObject();
+                  body.addProperty("model", config.model);
+                  body.addProperty("max_tokens", 120);
+                  JsonArray msgs = new JsonArray();
+                  JsonObject sys = new JsonObject();
+                  sys.addProperty("role", "system");
+                  sys.addProperty("content", system);
+                  JsonObject usr = new JsonObject();
+                  usr.addProperty("role", "user");
+                  usr.addProperty("content", userText);
+                  msgs.add(sys);
+                  msgs.add(usr);
+                  body.add("messages", msgs);
+
+                  HttpRequest req = HttpRequest.newBuilder(URI.create(config.api_url))
+                          .timeout(Duration.ofSeconds(30))
+                          .header("Content-Type", "application/json")
+                          .header("Authorization", "Bearer " + config.api_key)
+                          .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
+                          .build();
+
+                  var server = player.getServer();
+                  HTTP.sendAsync(req, HttpResponse.BodyHandlers.ofString()).whenComplete((res, err) -> {
+                      String reply;
+                      if (err != null) {
+                          reply = "Koneksi ke AI gagal, bos.";
+                      } else if (res.statusCode() / 100 != 2) {
+                          reply = "AI menolak (kode " + res.statusCode() + "). Cek api_key dan model.";
+                      } else {
+                          try {
+                              reply = JsonParser.parseString(res.body()).getAsJsonObject()
+                                      .getAsJsonArray("choices").get(0).getAsJsonObject()
+                                      .getAsJsonObject("message").get("content").getAsString().trim();
+                          } catch (Exception e) {
+                              reply = "Aku bingung membaca jawaban AI.";
+                          }
+                      }
+                      final String out = "<Pendamping> " + reply;
+                      server.execute(() -> player.sendMessage(Text.literal(out)));
+                  });
+              }
+
+              private static void loadConfig() {
+                  Path path = FabricLoader.getInstance().getConfigDir().resolve("pendamping.json");
+                  try {
+                      if (Files.exists(path)) {
+                          config = GSON.fromJson(Files.readString(path), Config.class);
+                          if (config == null) config = new Config();
+                      } else {
+                          Files.writeString(path, GSON.toJson(config));
+                      }
+                  } catch (IOException e) {
+                      System.err.println("[Pendamping] Gagal membaca config: " + e.getMessage());
+                  }
+              }
+          }
+          __EOF__
+          mkdir -p "$(dirname src/main/java/id/bos/pendamping/PendampingClient.java)"
+          cat > src/main/java/id/bos/pendamping/PendampingClient.java <<'__EOF__'
+          package id.bos.pendamping;
+
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.rendering.v1.EntityRendererRegistry;
+
+          public class PendampingClient implements ClientModInitializer {
+              @Override
+              public void onInitializeClient() {
+                  EntityRendererRegistry.register(PendampingMod.COMPANION, CompanionRenderer::new);
+              }
+          }
+          __EOF__
+          mkdir -p "$(dirname src/main/java/id/bos/pendamping/CompanionRenderer.java)"
+          cat > src/main/java/id/bos/pendamping/CompanionRenderer.java <<'__EOF__'
+          package id.bos.pendamping;
+
+          import net.minecraft.client.render.entity.BipedEntityRenderer;
+          import net.minecraft.client.render.entity.EntityRendererFactory;
+          import net.minecraft.client.render.entity.model.EntityModelLayers;
+          import net.minecraft.client.render.entity.model.PlayerEntityModel;
+          import net.minecraft.util.Identifier;
+
+          public class CompanionRenderer extends BipedEntityRenderer<CompanionEntity, PlayerEntityModel<CompanionEntity>> {
+              private static final Identifier TEXTURE = new Identifier("textures/entity/player/wide/steve.png");
+
+              public CompanionRenderer(EntityRendererFactory.Context ctx) {
+                  super(ctx, new PlayerEntityModel<>(ctx.getPart(EntityModelLayers.PLAYER), false), 0.5f);
+              }
+
+              @Override
+              public Identifier getTexture(CompanionEntity entity) {
+                  return TEXTURE;
+              }
+          }
+          __EOF__
+
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.5
+      - name: Build
+        run: gradle build --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pendamping-jar
+          path: build/libs/pendamping-*.jar
